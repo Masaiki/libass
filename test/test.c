@@ -221,10 +221,14 @@ int main(int argc, char *argv[])
 {
     int frame_w = 1280;
     int frame_h = 720;
+    int vertical_metrics = (argc == 5 || argc == 7) &&
+                           !strcmp(argv[argc - 1], "--vertical-metrics");
+    if (vertical_metrics)
+        argc--;
 
     if (argc != 4 && argc != 6) {
         printf("usage: %s <image file> <subtitle file> <time> "
-               "[<storage width> <storage height>]\n",
+               "[<storage width> <storage height>] [--vertical-metrics]\n",
                 argv[0] ? argv[0] : "test");
         exit(1);
     }
@@ -246,6 +250,13 @@ int main(int argc, char *argv[])
     ASS_Track *track = ass_read_file(ass_library, subfile, NULL);
     if (!track) {
         printf("track init failed!\n");
+        return 1;
+    }
+    if (vertical_metrics && ass_track_set_feature(track, ASS_FEATURE_VERTICAL_METRICS, 1)) {
+        fprintf(stderr, "Vertical metrics unavailable\n");
+        ass_free_track(track);
+        ass_renderer_done(ass_renderer);
+        ass_library_done(ass_library);
         return 1;
     }
 

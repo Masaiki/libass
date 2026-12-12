@@ -1,0 +1,32 @@
+[Script Info]
+; Run libass_test out.png test/vertical-metrics.ass 1 3840 2160 --vertical-metrics
+; Repeat without --vertical-metrics to check the legacy layout.
+; Check the fontselect log for the actual face. The fonts are not bundled.
+; #619
+; Render at 1 s, 3840x2160 with Source Han Sans JP Regular (CFF, 1000 units/em,
+; head.xMin = -1002, head.xMax = 2928). Compare the default with a second track
+; configured before the first ass_render_frame call using
+; ass_track_set_feature(track, ASS_FEATURE_VERTICAL_METRICS, 1);
+; GDI ascent/descent at 1000 units/em is 2808/1122 vertically and 1160/288
+; horizontally. The vertical text should occupy approximately x=1367..1415,
+; y=989..1216 with the feature enabled. The horizontal text must not move.
+; #600 at 6 s, 1920x1080, MS UI Gothic. Check paired brackets, halfwidth
+; punctuation and the positions of the final ideographic full stop and comma.
+; #701 at 11 s, 1920x1080, FZBaoSong-Z04. Expect a horizontal rule and
+; a vertical rule. The font only exposes vert under the hani script.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Source Han Sans JP,80,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\fn@Source Han Sans JP\frz270\an7\pos(512.199,326.188)}フォント
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\pos(636.519,391.823)}フォント
+Dialogue: 0,0:00:05.00,0:00:10.00,Default,,0,0,0,,{\fn@MS UI Gothic\fs48\frz270\an7\pos(1273.333,13.333)}「」｢｣【】《》〚〛。、\N！!？?‼⁉⁇\N〘〙『』（）()…‥\N〔〕〈〉［］[]｛｝\Nあいうえお
+Dialogue: 0,0:00:10.00,0:00:15.00,Default,,0,0,0,,{\fn@方正报宋_GBK\an7\b1\frz180\fs40\pos(455,75)}——————————————————
+Dialogue: 0,0:00:10.00,0:00:15.00,Default,,0,0,0,,{\fn@方正报宋_GBK\an7\b1\frz270\fs40\pos(476.333,53.667)}—————————
