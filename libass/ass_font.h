@@ -43,6 +43,7 @@ enum ass_vertical_mode {
     VERTICAL_LEGACY,
     VERTICAL_TRUETYPE,
     VERTICAL_CFF,
+    VERTICAL_CFF_VRT2,
 };
 
 struct ass_font {

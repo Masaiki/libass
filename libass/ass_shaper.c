@@ -27,17 +27,19 @@
 #include <limits.h>
 #include <stdbool.h>
 
+#include <hb-ot.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 enum {
     VERT = 0,
+    VRT2,
     VKNA,
     KERN,
     LIGA,
-    CLIG
+    CLIG,
+    NUM_FEATURES
 };
-#define NUM_FEATURES 5
 
 enum {
     WHOLE_TEXT_LAYOUT_OFF,
@@ -80,7 +82,7 @@ struct ass_shaper {
 struct ass_shaper_metrics_data {
     Cache *metrics_cache;
     FaceSizeMetricsHashKey hash_key;
-    bool use_vertical_advance;
+    hb_set_t *legacy_vertical_glyphs;
 };
 
 /**
@@ -103,7 +105,8 @@ static bool check_codepoint_allocations(ASS_Shaper *shaper, size_t new_size)
     if (new_size > shaper->n_codepoints) {
         if (!ASS_REALLOC_ARRAY(shaper->ctypes, new_size) ||
 #ifdef USE_FRIBIDI_EX_API
-            (shaper->bidi_brackets && !ASS_REALLOC_ARRAY(shaper->btypes, new_size)) ||
+            // Tracks can switch bracket matching without changing the length.
+            !ASS_REALLOC_ARRAY(shaper->btypes, new_size) ||
 #endif
             !ASS_REALLOC_ARRAY(shaper->emblevels, new_size) ||
             !ASS_REALLOC_ARRAY(shaper->cmap, new_size))
@@ -156,10 +159,12 @@ static bool init_features(ASS_Shaper *shaper)
         return false;
 
     shaper->n_features = NUM_FEATURES;
+    shaper->features[VERT].tag = HB_TAG('v', 'e', 'r', 't');
     shaper->features[VERT].end = UINT_MAX;
+    shaper->features[VRT2].tag = HB_TAG('v', 'r', 't', '2');
+    shaper->features[VRT2].end = UINT_MAX;
     shaper->features[VKNA].tag = HB_TAG('v', 'k', 'n', 'a');
     shaper->features[VKNA].end = UINT_MAX;
-    shaper->features[KERN].tag = HB_TAG('k', 'e', 'r', 'n');
     shaper->features[KERN].end = UINT_MAX;
     shaper->features[LIGA].tag = HB_TAG('l', 'i', 'g', 'a');
     shaper->features[LIGA].end = UINT_MAX;
@@ -175,11 +180,15 @@ static bool init_features(ASS_Shaper *shaper)
 static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
 {
     enum ass_vertical_mode mode = info->font->vertical_mode[info->face_index];
-    shaper->features[VERT].tag = mode == VERTICAL_CFF ?
-        HB_TAG('v', 'r', 't', '2') : HB_TAG('v', 'e', 'r', 't');
-    shaper->features[VERT].value = mode == VERTICAL_LEGACY ?
-        info->font->desc.vertical : !!(info->flags & DECO_ROTATE);
+    bool vertical = ass_glyph_uses_vertical_metrics(info);
+    bool vrt2 = vertical && mode == VERTICAL_CFF_VRT2;
+    // vrt2 includes the upright alternates from vert. Never apply both.
+    shaper->features[VRT2].value = vrt2;
+    // GDI also substitutes sideways glyphs (e.g. arrows in MS Gothic).
+    shaper->features[VERT].value = info->font->desc.vertical && !vrt2;
     shaper->features[VKNA].value = mode == VERTICAL_LEGACY && info->font->desc.vertical;
+    shaper->features[KERN].tag = vertical ? HB_TAG('v', 'k', 'r', 'n') :
+                                           HB_TAG('k', 'e', 'r', 'n');
 
     // disable ligatures if horizontal spacing is non-standard
     if (info->hspacing)
@@ -212,23 +221,15 @@ static void update_hb_size(hb_font_t *hb_font, FT_Face face, FT_Size_Metrics *m)
  */
 
 static FT_Glyph_Metrics *
-get_cached_metrics(struct ass_shaper_metrics_data *metrics,
-                   hb_codepoint_t unicode, hb_codepoint_t glyph)
+get_cached_metrics(struct ass_shaper_metrics_data *metrics, hb_codepoint_t glyph)
 {
-    // Legacy layout primes the cache with the nominal glyph's orientation.
-    // In GDI layout the shaping run selects the advance after substitution.
-    ASS_Font *font = metrics->hash_key.font;
-    bool rotate = font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND &&
-                  font->vertical_mode[metrics->hash_key.face_index] == VERTICAL_LEGACY;
-
     GlyphMetricsHashKey key = {
         .font = metrics->hash_key.font,
         .face_index = metrics->hash_key.face_index,
         .size = metrics->hash_key.size,
         .glyph_index = glyph,
     };
-    FT_Glyph_Metrics *val = ass_cache_get(metrics->metrics_cache, &key,
-                                          rotate ? metrics : NULL);
+    FT_Glyph_Metrics *val = ass_cache_get(metrics->metrics_cache, &key, NULL);
     if (!val || val->width < 0)
         return NULL;
 
@@ -270,8 +271,6 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 
     if (k->font->vertical_mode[k->face_index] != VERTICAL_LEGACY)
         v->vertAdvance = d16_to_d6(face->glyph->linearVertAdvance);
-    else if (priv)  // rotate
-        v->horiAdvance = v->vertAdvance;
 
     return 1;
 }
@@ -311,12 +310,9 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     *glyph = ass_font_index_magic(face, unicode);
     if (*glyph)
         *glyph = FT_Get_Char_Index(face, *glyph);
-    if (!*glyph)
-        return false;
-
-    // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
-    return true;
+    if (*glyph && metrics_priv->legacy_vertical_glyphs)
+        hb_set_add(metrics_priv->legacy_vertical_glyphs, *glyph);
+    return *glyph != 0;
 }
 
 static hb_bool_t
@@ -329,12 +325,9 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     *glyph = ass_font_index_magic(face, unicode);
     if (*glyph)
         *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
-    if (!*glyph)
-        return false;
-
-    // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
-    return true;
+    if (*glyph && metrics_priv->legacy_vertical_glyphs)
+        hb_set_add(metrics_priv->legacy_vertical_glyphs, *glyph);
+    return *glyph != 0;
 }
 
 static hb_position_t
@@ -342,11 +335,14 @@ cached_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
     if (!metrics)
         return 0;
 
-    return metrics_priv->use_vertical_advance ? metrics->vertAdvance : metrics->horiAdvance;
+    if (metrics_priv->legacy_vertical_glyphs &&
+        hb_set_has(metrics_priv->legacy_vertical_glyphs, glyph))
+        return metrics->vertAdvance;
+    return metrics->horiAdvance;
 }
 
 static hb_position_t
@@ -354,11 +350,11 @@ cached_v_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
     if (!metrics)
         return 0;
 
-    return metrics_priv->use_vertical_advance ? -metrics->vertAdvance : metrics->vertAdvance;
+    return -metrics->vertAdvance;
 }
 
 static hb_bool_t
@@ -372,18 +368,16 @@ static hb_bool_t
 cached_v_origin(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                 hb_position_t *x, hb_position_t *y, void *user_data)
 {
-    struct ass_shaper_metrics_data *metrics_priv = font_data;
-    if (metrics_priv->use_vertical_advance) {
-        // ass_get_glyph_outline applies the vertical origin during rotation.
-        *x = *y = 0;
-        return true;
+    struct ass_shaper_metrics_data *data = font_data;
+    *x = *y = 0;
+    // Only TrueType origins vary between glyphs. GPOS needs their relative
+    // positions to attach a mark to a base with a different top bearing.
+    if (data->hash_key.font->vertical_mode[data->hash_key.face_index] == VERTICAL_TRUETYPE) {
+        FT_Glyph_Metrics *metrics = get_cached_metrics(data, glyph);
+        if (!metrics)
+            return false;
+        *y = metrics->horiBearingY + metrics->vertBearingY;
     }
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
-    if (!metrics)
-        return false;
-
-    *x = metrics->horiBearingX - metrics->vertBearingX;
-    *y = metrics->horiBearingY + metrics->vertBearingY;
     return true;
 }
 
@@ -413,7 +407,7 @@ cached_extents(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                hb_glyph_extents_t *extents, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
     if (!metrics)
         return false;
 
@@ -455,6 +449,15 @@ bool ass_create_hb_font(ASS_Font *font, int index)
     hb_face_set_index(hb_face, face->face_index);
     hb_face_set_upem(hb_face, face->units_per_EM);
 
+    if (font->vertical_mode[index] == VERTICAL_CFF) {
+        const hb_tag_t tags[] = { HB_TAG('v', 'r', 't', '2'), HB_TAG_NONE };
+        hb_set_t *lookups = hb_set_create();
+        hb_ot_layout_collect_lookups(hb_face, HB_OT_TAG_GSUB, NULL, NULL, tags, lookups);
+        if (!hb_set_is_empty(lookups))
+            font->vertical_mode[index] = VERTICAL_CFF_VRT2;
+        hb_set_destroy(lookups);
+    }
+
     hb_font_t *hb_font = hb_font_create(hb_face);
     hb_face_destroy(hb_face);
     if (hb_font_is_immutable(hb_font))
@@ -463,6 +466,13 @@ bool ass_create_hb_font(ASS_Font *font, int index)
     font->hb_fonts[index] = hb_font;
 
     return true;
+}
+
+static void free_metrics(void *data)
+{
+    struct ass_shaper_metrics_data *metrics = data;
+    hb_set_destroy(metrics->legacy_vertical_glyphs);
+    free(metrics);
 }
 
 /**
@@ -495,11 +505,12 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
     }
     metrics->metrics_cache = shaper->metrics_cache;
     metrics->hash_key = key;
-    // Vertical substitutions can bypass the nominal glyph's cached advance.
-    // Rotation is constant within a shape run, including substituted glyphs.
-    metrics->use_vertical_advance = ass_glyph_uses_vertical_metrics(info);
+    // Legacy layout only used vertical advances for glyphs seen before
+    // substitution. Scope this to the run, never to the shared metrics cache.
+    if ((info->flags & DECO_ROTATE) && font->vertical_mode[info->face_index] == VERTICAL_LEGACY)
+        metrics->legacy_vertical_glyphs = hb_set_create();
 
-    hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free);
+    hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free_metrics);
 
     update_hb_size(hb_font, font->faces[info->face_index], m);
 
@@ -594,11 +605,11 @@ static hb_language_t script_to_language(hb_script_t script)
  * \brief Determine language to be used for shaping a run.
  *
  * \param shaper shaper instance
- * \param script script tag associated with run
+ * \param info first character in the run
  * \return language tag
  */
 static hb_language_t
-hb_shaper_get_run_language(ASS_Shaper *shaper, hb_script_t script)
+hb_shaper_get_run_language(ASS_Shaper *shaper, const GlyphInfo *info)
 {
     hb_language_t lang;
 
@@ -607,10 +618,11 @@ hb_shaper_get_run_language(ASS_Shaper *shaper, hb_script_t script)
         return shaper->language;
 
     // get default language for given script
-    lang = script_to_language(script);
+    lang = script_to_language(info->script);
 
-    // no dice, use system default
-    if (lang == HB_LANGUAGE_INVALID)
+    // Keep legacy language selection, but don't let the host locale
+    // select localized forms for opt-in @font runs without a language.
+    if (lang == HB_LANGUAGE_INVALID && !info->font->desc.vertical_metrics)
         lang = hb_language_get_default();
 
     return lang;
@@ -620,11 +632,12 @@ hb_shaper_get_run_language(ASS_Shaper *shaper, hb_script_t script)
  * \brief Feed a run of shaped characters into the GlyphInfo array.
  *
  * \param glyphs GlyphInfo array
+ * \param font font used for shaping
  * \param buf buffer of shaped run
  * \param offset offset into GlyphInfo array
  */
 static void
-shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
+shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_font_t *font, hb_buffer_t *buf, int offset)
 {
     int j;
     int num_glyphs = hb_buffer_get_length(buf);
@@ -656,6 +669,10 @@ shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
         // Keep ASS positioning and line layout in their original coordinate
         // system. The glyph outline undergoes the same quarter turn.
         if (vertical) {
+            // Keep GPOS adjustments, but leave the origin translation to
+            // the rotated outline (including its unrotated decorations).
+            hb_font_add_glyph_origin_for_direction(font, info->glyph_index, HB_DIRECTION_TTB,
+                                                   &pos[j].x_offset, &pos[j].y_offset);
             info->offset.x  = ass_lrint(-info->scale_x * pos[j].y_offset);
             info->offset.y  = ass_lrint(-info->scale_y * pos[j].x_offset);
             info->advance.x = ass_lrint(-info->scale_x * pos[j].y_advance);
@@ -734,17 +751,16 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         // TTB lets HarfBuzz find vert even for punctuation-only runs when
         // the font exposes it under a different script (e.g. hani, #701).
         GlyphInfo *first = glyphs + offset;
-        if ((first->flags & DECO_ROTATE) &&
-            first->font->vertical_mode[first->face_index] == VERTICAL_TRUETYPE)
+        if (ass_glyph_uses_vertical_metrics(first))
             props.direction = HB_DIRECTION_TTB;
         props.script = first->script;
-        props.language  = hb_shaper_get_run_language(shaper, props.script);
+        props.language = hb_shaper_get_run_language(shaper, first);
         hb_buffer_set_segment_properties(buf, &props);
 
         set_run_features(shaper, first);
         hb_shape(font, buf, shaper->features, shaper->n_features);
 
-        shape_harfbuzz_process_run(glyphs, buf,
+        shape_harfbuzz_process_run(glyphs, font, buf,
                 shaper->whole_text_layout ? 0 : offset - lead_context);
         hb_buffer_reset(buf);
 
@@ -823,6 +839,11 @@ static void shape_fribidi(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
     // update indexes
     for (i = 0; i < len; i++) {
         GlyphInfo *info = glyphs + i;
+        if (ass_glyph_uses_vertical_metrics(info)) {
+            // HarfBuzz needs the original text, before FriBidi mirroring.
+            shaper->event_text[i] = info->symbol;
+            continue;
+        }
         FT_Face face = info->font->faces[info->face_index];
         info->symbol = shaper->event_text[i];
         info->glyph_index = ass_font_index_magic(face, shaper->event_text[i]);
@@ -879,6 +900,15 @@ static void ass_shaper_skip_characters(GlyphInfo *glyphs, size_t len)
     }
 }
 
+static bool is_mark(uint32_t symbol)
+{
+    hb_unicode_general_category_t category =
+        hb_unicode_general_category(hb_unicode_funcs_get_default(), symbol);
+    return category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
+           category == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+           category == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
+}
+
 /**
  * \brief Find shape runs according to the event's selected fonts
  */
@@ -898,15 +928,18 @@ void ass_shaper_find_runs(ASS_Shaper *shaper, ASS_Renderer *render_priv,
             // get font face and glyph index
             ass_font_get_index(render_priv->fontselect, info->font,
                     info->symbol, &info->face_index, &info->glyph_index);
-            if (info->font->desc.vertical_metrics &&
-                ass_font_rotate_glyph(info->font, info->face_index, info->symbol))
+        }
+        if (info->font->desc.vertical_metrics && !info->drawing_text.str) {
+            // Marks and shaping controls must not split a vertical cluster.
+            if (i && !info->starts_new_run && info->font == glyphs[i - 1].font &&
+                (info->skip || is_mark(info->symbol)))
+                info->flags |= glyphs[i - 1].flags & DECO_ROTATE;
+            else if (!info->skip &&
+                     ass_font_rotate_glyph(info->font, info->face_index, info->symbol))
                 info->flags |= DECO_ROTATE;
         }
         if (i > 0) {
             GlyphInfo *last = glyphs + i - 1;
-            // Keep variation selectors and joiners in their base glyph's run.
-            if (info->skip && info->font == last->font && info->font->desc.vertical_metrics)
-                info->flags |= last->flags & DECO_ROTATE;
             if ((last->font != info->font ||
                     (!info->skip &&
                         last->face_index != info->face_index) ||

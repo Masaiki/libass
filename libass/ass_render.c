@@ -895,6 +895,10 @@ static void compute_string_bbox(TextInfo *text, ASS_DRect *bbox)
             GlyphInfo *info = text->glyphs + i;
             if (info->skip) continue;
             double s = d6_to_double(info->pos.x);
+            // Align on the pen, so a vertical GPOS placement on the first
+            // or last glyph doesn't shift the entire line in response.
+            if (ass_glyph_uses_vertical_metrics(info))
+                s -= d6_to_double(info->offset.x);
             double e = s + d6_to_double(info->cluster_advance.x);
             bbox->x_min = FFMIN(bbox->x_min, s);
             bbox->x_max = FFMAX(bbox->x_max, e);

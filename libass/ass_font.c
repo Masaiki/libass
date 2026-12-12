@@ -20,6 +20,7 @@
 #include "ass_compat.h"
 
 #include <inttypes.h>
+#include <hb.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_SYNTHESIS_H
@@ -412,34 +413,49 @@ static enum ass_vertical_mode set_font_metrics(FT_Face face, bool vertical_metri
     return head && os2 && !postscript ? VERTICAL_TRUETYPE : VERTICAL_LEGACY;
 }
 
-// GDI rotates all glyphs of a vertical CFF font. For TrueType it uses
-// fullwidth ranges and the font's double-byte code page.
+// vrt2 supplies pre-rotated sideways forms. With vert, the renderer
+// must distinguish upright characters from sideways ones.
 bool ass_font_rotate_glyph(ASS_Font *font, int face_index, uint32_t symbol)
 {
     switch (font->vertical_mode[face_index]) {
     case VERTICAL_LEGACY:
         return symbol >= VERTICAL_LOWER_BOUND;
-    case VERTICAL_CFF:
+    case VERTICAL_CFF_VRT2:
         return true;
+    case VERTICAL_CFF:
     case VERTICAL_TRUETYPE:
         break;
     }
 
-    if (symbol < 0x80 || (symbol >= 0xff61 && symbol <= 0xff9f))
+    // Exclude halfwidth kana and Hangul before checking their scripts.
+    if (symbol < 0x80 || (symbol >= 0xff61 && symbol <= 0xffdc))
         return false;
-    if ((symbol >= 0x1100 && symbol <= 0x11ff) ||
-        (symbol >= 0x2000 && symbol <= 0x206f) ||
+
+    // Use the original script, not the surrounding run's resolved script.
+    // This also covers supplementary kana and new ideograph extensions.
+    switch (hb_unicode_script(hb_unicode_funcs_get_default(), symbol)) {
+    case HB_SCRIPT_HAN:
+    case HB_SCRIPT_HANGUL:
+    case HB_SCRIPT_HIRAGANA:
+    case HB_SCRIPT_KATAKANA:
+    case HB_SCRIPT_BOPOMOFO:
+    case HB_SCRIPT_YI:
+        return true;
+    default:
+        break;
+    }
+
+    // GDI also rotates entire blocks of punctuation and symbols, even
+    // when their Unicode vertical orientation is sideways (e.g. U+2014).
+    if ((symbol >= 0x2000 && symbol <= 0x206f) ||
         (symbol >= 0x2100 && symbol <= 0x214f) ||
         (symbol >= 0x2460 && symbol <= 0x24ff) ||
         (symbol >= 0x25a0 && symbol <= 0x27ff) ||
-        (symbol >= 0x3001 && symbol <= 0x319f) ||
-        (symbol >= 0x31f0 && symbol <= 0xa4cf) ||
-        (symbol >= 0xac00 && symbol <= 0xd7a3) ||
-        (symbol >= 0xe000 && symbol <= 0xfaff) ||
+        (symbol >= 0x3001 && symbol <= 0x33ff) ||
+        (symbol >= 0xe000 && symbol <= 0xf8ff) ||
         (symbol >= 0xfe30 && symbol <= 0xfe4f) ||
         (symbol >= 0xff01 && symbol <= 0xff60) ||
-        (symbol >= 0xffe0 && symbol <= 0xffee) ||
-        (symbol >= 0x20000 && symbol <= 0x3ffff))
+        (symbol >= 0xffe0 && symbol <= 0xffee))
         return true;
 
     TT_OS2 *os2 = FT_Get_Sfnt_Table(font->faces[face_index], FT_SFNT_OS2);
@@ -950,14 +966,15 @@ bool ass_get_glyph_outline(ASS_Outline *outline, int32_t *advance,
     if (flags & DECO_ROTATE) {
         TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
         int64_t dv, desc;
-        if (os2 && font->vertical_mode[face_index] == VERTICAL_CFF) {
-            // The origin is independent of the glyph's vertical advance.
+        enum ass_vertical_mode mode = font->vertical_mode[face_index];
+        if (mode == VERTICAL_CFF || mode == VERTICAL_CFF_VRT2) {
+            // GDI uses the typographic ascender even for VORG exceptions.
             int offset = vertical_baseline_offset(face, os2);
             dv = ((int64_t) os2->sTypoAscender * y_scale + 0x8000) >> 16;
             desc = ((int64_t) offset * y_scale + 0x8000) >> 16;
         } else {
             desc = os2 ? ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16 : 0;
-            if (font->vertical_mode[face_index] == VERTICAL_TRUETYPE) {
+            if (mode == VERTICAL_TRUETYPE) {
                 // The top side bearing in vmtx is relative to the glyph's
                 // top edge, even when two alternates have equal advances.
                 dv = (int64_t) face->glyph->metrics.horiBearingY +
