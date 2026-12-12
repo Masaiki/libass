@@ -210,7 +210,7 @@ static inline int int_to_d16(int x)
 }
 static inline int d16_to_d6(int x)
 {
-    return (x + 512) >> 10;
+    return ((int64_t) x + 512) >> 10;
 }
 static inline int d6_to_d16(int x)
 {
