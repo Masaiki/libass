@@ -39,12 +39,12 @@ typedef struct ass_font ASS_Font;
 #define DECO_STRIKETHROUGH 2
 #define DECO_ROTATE        4
 
-enum ass_vertical_mode {
+typedef enum {
     VERTICAL_LEGACY,
     VERTICAL_TRUETYPE,
     VERTICAL_CFF,
     VERTICAL_CFF_VRT2,
-};
+} VerticalMode;
 
 struct ass_font {
     ASS_FontDesc desc;
@@ -52,7 +52,7 @@ struct ass_font {
     FT_Library ftlibrary;
     int faces_uid[ASS_FONT_MAX_FACES];
     FT_Face faces[ASS_FONT_MAX_FACES];
-    enum ass_vertical_mode vertical_mode[ASS_FONT_MAX_FACES];
+    VerticalMode vertical_mode[ASS_FONT_MAX_FACES];
     struct hb_font_t *hb_fonts[ASS_FONT_MAX_FACES];
     int n_faces;
 };

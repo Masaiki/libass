@@ -73,6 +73,7 @@ struct ass_shaper {
 
 #ifdef USE_FRIBIDI_EX_API
     FriBidiBracketType *btypes;
+    size_t n_btypes;
     bool bidi_brackets;
 #endif
 
@@ -104,15 +105,19 @@ static bool check_codepoint_allocations(ASS_Shaper *shaper, size_t new_size)
 {
     if (new_size > shaper->n_codepoints) {
         if (!ASS_REALLOC_ARRAY(shaper->ctypes, new_size) ||
-#ifdef USE_FRIBIDI_EX_API
-            // Tracks can switch bracket matching without changing the length.
-            !ASS_REALLOC_ARRAY(shaper->btypes, new_size) ||
-#endif
             !ASS_REALLOC_ARRAY(shaper->emblevels, new_size) ||
             !ASS_REALLOC_ARRAY(shaper->cmap, new_size))
             return false;
         shaper->n_codepoints = new_size;
     }
+#ifdef USE_FRIBIDI_EX_API
+    // A different track can enable bracket matching without growing the text.
+    if (shaper->bidi_brackets && new_size > shaper->n_btypes) {
+        if (!ASS_REALLOC_ARRAY(shaper->btypes, new_size))
+            return false;
+        shaper->n_btypes = new_size;
+    }
+#endif
     return true;
 }
 
@@ -179,7 +184,7 @@ static bool init_features(ASS_Shaper *shaper)
  */
 static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
 {
-    enum ass_vertical_mode mode = info->font->vertical_mode[info->face_index];
+    VerticalMode mode = info->font->vertical_mode[info->face_index];
     bool vertical = ass_glyph_uses_vertical_metrics(info);
     bool vrt2 = vertical && mode == VERTICAL_CFF_VRT2;
     // vrt2 includes the upright alternates from vert. Never apply both.
@@ -221,7 +226,8 @@ static void update_hb_size(hb_font_t *hb_font, FT_Face face, FT_Size_Metrics *m)
  */
 
 static FT_Glyph_Metrics *
-get_cached_metrics(struct ass_shaper_metrics_data *metrics, hb_codepoint_t glyph)
+get_cached_metrics(struct ass_shaper_metrics_data *metrics, hb_codepoint_t glyph,
+                   bool rotate)
 {
     GlyphMetricsHashKey key = {
         .font = metrics->hash_key.font,
@@ -229,7 +235,8 @@ get_cached_metrics(struct ass_shaper_metrics_data *metrics, hb_codepoint_t glyph
         .size = metrics->hash_key.size,
         .glyph_index = glyph,
     };
-    FT_Glyph_Metrics *val = ass_cache_get(metrics->metrics_cache, &key, NULL);
+    FT_Glyph_Metrics *val = ass_cache_get(metrics->metrics_cache, &key,
+                                          rotate ? metrics : NULL);
     if (!val || val->width < 0)
         return NULL;
 
@@ -269,7 +276,9 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 
     memcpy(v, &face->glyph->metrics, sizeof(FT_Glyph_Metrics));
 
-    if (k->font->vertical_mode[k->face_index] != VERTICAL_LEGACY)
+    if (priv)  // legacy @font advance
+        v->horiAdvance = v->vertAdvance;
+    else if (k->font->vertical_mode[k->face_index] != VERTICAL_LEGACY)
         v->vertAdvance = d16_to_d6(face->glyph->linearVertAdvance);
 
     return 1;
@@ -300,6 +309,22 @@ get_reference_table(hb_face_t *hbface, hb_tag_t tag, void *font_data)
   return blob;
 }
 
+static bool cache_mapped_glyph(struct ass_shaper_metrics_data *metrics,
+                               hb_codepoint_t unicode, hb_codepoint_t glyph)
+{
+    if (!glyph)
+        return false;
+
+    ASS_Font *font = metrics->hash_key.font;
+    // Preserve the first mapping's advance for legacy @fonts, even when
+    // another codepoint or a GSUB substitution later reuses the glyph.
+    if (!font->desc.vertical_metrics)
+        get_cached_metrics(metrics, glyph, font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND);
+    else if (metrics->legacy_vertical_glyphs)
+        hb_set_add(metrics->legacy_vertical_glyphs, glyph);
+    return true;
+}
+
 static hb_bool_t
 get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
                   hb_codepoint_t *glyph, void *user_data)
@@ -310,9 +335,7 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     *glyph = ass_font_index_magic(face, unicode);
     if (*glyph)
         *glyph = FT_Get_Char_Index(face, *glyph);
-    if (*glyph && metrics_priv->legacy_vertical_glyphs)
-        hb_set_add(metrics_priv->legacy_vertical_glyphs, *glyph);
-    return *glyph != 0;
+    return cache_mapped_glyph(metrics_priv, unicode, *glyph);
 }
 
 static hb_bool_t
@@ -325,9 +348,7 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     *glyph = ass_font_index_magic(face, unicode);
     if (*glyph)
         *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
-    if (*glyph && metrics_priv->legacy_vertical_glyphs)
-        hb_set_add(metrics_priv->legacy_vertical_glyphs, *glyph);
-    return *glyph != 0;
+    return cache_mapped_glyph(metrics_priv, unicode, *glyph);
 }
 
 static hb_position_t
@@ -335,7 +356,7 @@ cached_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph, false);
     if (!metrics)
         return 0;
 
@@ -350,7 +371,7 @@ cached_v_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph, false);
     if (!metrics)
         return 0;
 
@@ -373,7 +394,7 @@ cached_v_origin(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
     // Only TrueType origins vary between glyphs. GPOS needs their relative
     // positions to attach a mark to a base with a different top bearing.
     if (data->hash_key.font->vertical_mode[data->hash_key.face_index] == VERTICAL_TRUETYPE) {
-        FT_Glyph_Metrics *metrics = get_cached_metrics(data, glyph);
+        FT_Glyph_Metrics *metrics = get_cached_metrics(data, glyph, false);
         if (!metrics)
             return false;
         *y = metrics->horiBearingY + metrics->vertBearingY;
@@ -407,7 +428,7 @@ cached_extents(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                hb_glyph_extents_t *extents, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph);
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, glyph, false);
     if (!metrics)
         return false;
 
@@ -505,9 +526,10 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
     }
     metrics->metrics_cache = shaper->metrics_cache;
     metrics->hash_key = key;
-    // Legacy layout only used vertical advances for glyphs seen before
-    // substitution. Scope this to the run, never to the shared metrics cache.
-    if ((info->flags & DECO_ROTATE) && font->vertical_mode[info->face_index] == VERTICAL_LEGACY)
+    // Opt-in faces without vertical metrics still use horizontal shaping.
+    // Keep their pre-substitution glyphs local to this run.
+    if (font->desc.vertical_metrics && (info->flags & DECO_ROTATE) &&
+        font->vertical_mode[info->face_index] == VERTICAL_LEGACY)
         metrics->legacy_vertical_glyphs = hb_set_create();
 
     hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free_metrics);

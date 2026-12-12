@@ -354,13 +354,17 @@ uint32_t ass_font_index_magic(FT_Face face, uint32_t symbol)
     return symbol;
 }
 
-// GDI centers the em square between the OS/2 typographic ascender and descender.
+/**
+ * \brief Center the em square between the OS/2 typographic ascender and
+ * descender, truncating the offset towards zero as in GDI.
+ * \return Vertical CFF baseline offset in font units
+ */
 static int vertical_baseline_offset(FT_Face face, const TT_OS2 *os2)
 {
     return (os2->sTypoAscender + os2->sTypoDescender - face->units_per_EM) / 2;
 }
 
-static enum ass_vertical_mode set_font_metrics(FT_Face face, bool vertical_metrics)
+static VerticalMode set_font_metrics(FT_Face face, bool vertical_metrics)
 {
     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     TT_Header *head = vertical_metrics && FT_HAS_VERTICAL(face) ?
@@ -413,14 +417,20 @@ static enum ass_vertical_mode set_font_metrics(FT_Face face, bool vertical_metri
     return head && os2 && !postscript ? VERTICAL_TRUETYPE : VERTICAL_LEGACY;
 }
 
-// vrt2 supplies pre-rotated sideways forms. With vert, the renderer
-// must distinguish upright characters from sideways ones.
+/**
+ * \brief Determine whether to rotate a glyph outline for an @font.
+ * \param font selected font
+ * \param face_index face selected for this character
+ * \param symbol original Unicode codepoint before shaping
+ */
 bool ass_font_rotate_glyph(ASS_Font *font, int face_index, uint32_t symbol)
 {
     switch (font->vertical_mode[face_index]) {
     case VERTICAL_LEGACY:
         return symbol >= VERTICAL_LOWER_BOUND;
     case VERTICAL_CFF_VRT2:
+        // vrt2 supplies pre-rotated sideways forms. Apply the same turn
+        // to all outlines, including glyphs without a substitution.
         return true;
     case VERTICAL_CFF:
     case VERTICAL_TRUETYPE:
@@ -965,26 +975,26 @@ bool ass_get_glyph_outline(ASS_Outline *outline, int32_t *advance,
 
     if (flags & DECO_ROTATE) {
         TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
-        int64_t dv, desc;
-        enum ass_vertical_mode mode = font->vertical_mode[face_index];
+        int64_t origin_y, baseline;
+        VerticalMode mode = font->vertical_mode[face_index];
         if (mode == VERTICAL_CFF || mode == VERTICAL_CFF_VRT2) {
             // GDI uses the typographic ascender even for VORG exceptions.
             int offset = vertical_baseline_offset(face, os2);
-            dv = ((int64_t) os2->sTypoAscender * y_scale + 0x8000) >> 16;
-            desc = ((int64_t) offset * y_scale + 0x8000) >> 16;
+            origin_y = ((int64_t) os2->sTypoAscender * y_scale + 0x8000) >> 16;
+            baseline = ((int64_t) offset * y_scale + 0x8000) >> 16;
         } else {
-            desc = os2 ? ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16 : 0;
+            baseline = os2 ? ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16 : 0;
             if (mode == VERTICAL_TRUETYPE) {
                 // The top side bearing in vmtx is relative to the glyph's
                 // top edge, even when two alternates have equal advances.
-                dv = (int64_t) face->glyph->metrics.horiBearingY +
-                     face->glyph->metrics.vertBearingY;
+                origin_y = (int64_t) face->glyph->metrics.horiBearingY +
+                           face->glyph->metrics.vertBearingY;
             } else
-                dv = face->glyph->metrics.vertAdvance + desc;
+                origin_y = face->glyph->metrics.vertAdvance + baseline;
         }
-        if (llabs(desc) > 2 * OUTLINE_MAX || llabs(dv) > 2 * OUTLINE_MAX)
+        if (llabs(baseline) > 2 * OUTLINE_MAX || llabs(origin_y) > 2 * OUTLINE_MAX)
             goto fail;
-        ASS_Vector offs = { dv, -desc };
+        ASS_Vector offs = { origin_y, -baseline };
         if (!ass_outline_rotate_90(outline, offs))
             goto fail;
     }
