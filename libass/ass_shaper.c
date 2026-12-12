@@ -80,6 +80,7 @@ struct ass_shaper {
 struct ass_shaper_metrics_data {
     Cache *metrics_cache;
     FaceSizeMetricsHashKey hash_key;
+    bool use_vertical_advance;
 };
 
 /**
@@ -267,7 +268,9 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 
     memcpy(v, &face->glyph->metrics, sizeof(FT_Glyph_Metrics));
 
-    if (priv)  // rotate
+    if (k->font->use_vertical_metrics[k->face_index])
+        v->vertAdvance = d16_to_d6(face->glyph->linearVertAdvance);
+    else if (priv)  // rotate
         v->horiAdvance = v->vertAdvance;
 
     return 1;
@@ -343,7 +346,7 @@ cached_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
     if (!metrics)
         return 0;
 
-    return metrics->horiAdvance;
+    return metrics_priv->use_vertical_advance ? metrics->vertAdvance : metrics->horiAdvance;
 }
 
 static hb_position_t
@@ -487,6 +490,10 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
     }
     metrics->metrics_cache = shaper->metrics_cache;
     metrics->hash_key = key;
+    // Vertical substitutions can bypass the nominal glyph's cached advance.
+    // Rotation is constant within a shape run, including substituted glyphs.
+    metrics->use_vertical_advance = font->use_vertical_metrics[info->face_index] &&
+                                    (info->flags & DECO_ROTATE);
 
     hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free);
 

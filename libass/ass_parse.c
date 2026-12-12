@@ -27,6 +27,7 @@
 #include "ass_library.h"
 #include "ass_render.h"
 #include "ass_parse.h"
+#include "ass_priv.h"
 
 #define MAX_VALID_NARGS 7
 #define MAX_BE 127
@@ -95,6 +96,9 @@ void ass_update_font(RenderContext *state)
     } else {
         desc.vertical = 0;
     }
+    desc.vertical_metrics = desc.vertical &&
+        (state->renderer->track->parser_priv->feature_flags &
+         FEATURE_MASK(ASS_FEATURE_VERTICAL_METRICS));
 
     val = state->bold;
     // 0 = normal, 1 = bold, >1 = exact weight

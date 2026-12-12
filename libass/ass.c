@@ -1808,8 +1808,8 @@ int ass_track_set_feature(ASS_Track *track, ASS_Feature feature, int enable)
     if (feature >= sizeof(track->parser_priv->feature_flags) * CHAR_BIT || feature < 0)
         return -1;
 
-    // all supported non-meta features
-    static const uint32_t supported =
+    // Only features that deviate from VSFilter are toggled as a group.
+    static const uint32_t incompatible_extensions =
 #ifdef USE_FRIBIDI_EX_API
         FEATURE_MASK(ASS_FEATURE_BIDI_BRACKETS) |
 #endif
@@ -1818,11 +1818,14 @@ int ass_track_set_feature(ASS_Track *track, ASS_Feature feature, int enable)
 #endif
         FEATURE_MASK(ASS_FEATURE_WHOLE_TEXT_LAYOUT) |
         0;
+
+    const uint32_t supported = incompatible_extensions |
+        FEATURE_MASK(ASS_FEATURE_VERTICAL_METRICS);
     uint32_t requested = 0;
 
     switch (feature) {
     case ASS_FEATURE_INCOMPATIBLE_EXTENSIONS:
-        requested = supported;
+        requested = incompatible_extensions;
         break;
     default:
         if (!(FEATURE_MASK(feature) & supported))

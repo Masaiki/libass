@@ -1247,8 +1247,7 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
                                     render_priv->settings.hinting))
                 return 1;
             if (!ass_get_glyph_outline(&v->outline[0], &v->advance,
-                                       k->font->faces[k->face_index],
-                                       k->flags))
+                                       k->font, k->face_index, k->flags))
                 return 1;
             ass_font_get_asc_desc(k->font, k->face_index,
                                   &v->asc, &v->desc);

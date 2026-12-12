@@ -353,12 +353,35 @@ uint32_t ass_font_index_magic(FT_Face face, uint32_t symbol)
     return symbol;
 }
 
-static void set_font_metrics(FT_Face face)
+// GDI centers the em square between the OS/2 typographic ascender and descender.
+static int vertical_baseline_offset(FT_Face face, const TT_OS2 *os2)
 {
+    return (os2->sTypoAscender + os2->sTypoDescender - face->units_per_EM) / 2;
+}
+
+// Return whether this face also needs the GDI vertical glyph origin.
+static bool set_font_metrics(FT_Face face, bool vertical_metrics)
+{
+    TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    TT_Header *head = vertical_metrics && FT_HAS_VERTICAL(face) ?
+                      FT_Get_Sfnt_Table(face, ft_sfnt_head) : NULL;
+    if (head && os2 && ass_face_is_postscript(face)) {
+        // GDI sizes vertical CFF fonts by the width of the head bounding box (#619).
+        int offset = vertical_baseline_offset(face, os2);
+        int asc = head->xMax + offset;
+        int desc = head->xMin + offset;
+        int height = asc - desc;
+        if (height > 0 && height <= SHRT_MAX && asc <= SHRT_MAX && desc >= SHRT_MIN) {
+            face->ascender  = asc;
+            face->descender = desc;
+            face->height    = height;
+            return true;
+        }
+    }
+
     // Mimicking GDI's behavior for asc/desc/height.
     // These fields are (apparently) sometimes used for signed values,
     // despite being unsigned in the spec.
-    TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     if (os2 && ((short)os2->usWinAscent + (short)os2->usWinDescent != 0)) {
         face->ascender  =  (short)os2->usWinAscent;
         face->descender = -(short)os2->usWinDescent;
@@ -386,6 +409,7 @@ static void set_font_metrics(FT_Face face)
             face->height = face->ascender - face->descender;
         }
     }
+    return false;
 }
 
 FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
@@ -534,7 +558,8 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         return -1;
 
     ass_charmap_magic(font->library, face);
-    set_font_metrics(face);
+    font->use_vertical_metrics[font->n_faces] =
+        set_font_metrics(face, font->desc.vertical_metrics);
 
     font->faces[font->n_faces] = face;
     font->faces_uid[font->n_faces] = uid;
@@ -571,10 +596,7 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->library = render_priv->library;
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
-    font->desc.family = desc->family;
-    font->desc.bold = desc->bold;
-    font->desc.italic = desc->italic;
-    font->desc.vertical = desc->vertical;
+    font->desc = *desc;
 
     int error = add_face(render_priv->fontselect, font, 0);
     if (error == -1)
@@ -831,8 +853,9 @@ void ass_font_clear(ASS_Font *font)
  * \brief Convert glyph into ASS_Outline according to decoration flags
  **/
 bool ass_get_glyph_outline(ASS_Outline *outline, int32_t *advance,
-                           FT_Face face, unsigned flags)
+                           ASS_Font *font, int face_index, unsigned flags)
 {
+    FT_Face face = font->faces[face_index];
     int32_t y_scale = face->size->metrics.y_scale;
     int32_t adv = face->glyph->advance.x;
     if (flags & DECO_ROTATE)
@@ -885,14 +908,17 @@ bool ass_get_glyph_outline(ASS_Outline *outline, int32_t *advance,
 
     if (flags & DECO_ROTATE) {
         TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
-        int64_t desc = 0;
-        if (os2) {
-            desc = ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16;
-            if (llabs(desc) > 2 * OUTLINE_MAX)
-                goto fail;
+        int64_t dv, desc;
+        if (os2 && font->use_vertical_metrics[face_index]) {
+            // The origin is independent of the glyph's vertical advance.
+            int offset = vertical_baseline_offset(face, os2);
+            dv = ((int64_t) os2->sTypoAscender * y_scale + 0x8000) >> 16;
+            desc = ((int64_t) offset * y_scale + 0x8000) >> 16;
+        } else {
+            desc = os2 ? ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16 : 0;
+            dv = face->glyph->metrics.vertAdvance + desc;
         }
-        int64_t dv = face->glyph->metrics.vertAdvance + desc;
-        if (llabs(dv) > 2 * OUTLINE_MAX)
+        if (llabs(desc) > 2 * OUTLINE_MAX || llabs(dv) > 2 * OUTLINE_MAX)
             goto fail;
         ASS_Vector offs = { dv, -desc };
         if (!ass_outline_rotate_90(outline, offs))
