@@ -39,13 +39,19 @@ typedef struct ass_font ASS_Font;
 #define DECO_STRIKETHROUGH 2
 #define DECO_ROTATE        4
 
+enum ass_vertical_mode {
+    VERTICAL_LEGACY,
+    VERTICAL_TRUETYPE,
+    VERTICAL_CFF,
+};
+
 struct ass_font {
     ASS_FontDesc desc;
     ASS_Library *library;
     FT_Library ftlibrary;
     int faces_uid[ASS_FONT_MAX_FACES];
     FT_Face faces[ASS_FONT_MAX_FACES];
-    bool use_vertical_metrics[ASS_FONT_MAX_FACES];
+    enum ass_vertical_mode vertical_mode[ASS_FONT_MAX_FACES];
     struct hb_font_t *hb_fonts[ASS_FONT_MAX_FACES];
     int n_faces;
 };
@@ -56,6 +62,7 @@ void ass_face_set_size(FT_Face face, double size);
 int ass_face_get_weight(FT_Face face);
 FT_Long ass_face_get_style_flags(FT_Face face);
 bool ass_face_is_postscript(FT_Face face);
+bool ass_font_rotate_glyph(ASS_Font *font, int face_index, uint32_t symbol);
 void ass_font_get_asc_desc(ASS_Font *font, int face_index,
                            int *asc, int *desc);
 int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,

@@ -1223,7 +1223,8 @@ get_outline_glyph(RenderContext *state, GlyphInfo *info)
     info->bbox.x_max = ass_lrint(val->cbox.x_max * scale.x + offset.x);
     info->bbox.y_max = ass_lrint(val->cbox.y_max * scale.y + offset.y);
 
-    if (info->drawing_text.str || priv->settings.shaper == ASS_SHAPING_SIMPLE) {
+    if (info->drawing_text.str || (priv->settings.shaper == ASS_SHAPING_SIMPLE &&
+                                   !ass_glyph_uses_vertical_metrics(info))) {
         info->cluster_advance.x = info->advance.x = ass_lrint(val->advance * scale.x);
         info->cluster_advance.y = info->advance.y = 0;
     }
@@ -2141,7 +2142,8 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         info->bold = state->bold;
         info->italic = state->italic;
         info->flags = state->flags;
-        if (info->font->desc.vertical && code >= VERTICAL_LOWER_BOUND)
+        if (info->font->desc.vertical && !info->font->desc.vertical_metrics &&
+            code >= VERTICAL_LOWER_BOUND)
             info->flags |= DECO_ROTATE;
         info->frx = state->frx;
         info->fry = state->fry;

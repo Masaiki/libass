@@ -287,10 +287,11 @@ typedef enum {
     ASS_FEATURE_WRAP_UNICODE,
 
     /**
-     * Match VSFilter's sizing and baseline for vertical (@-prefixed) OpenType
-     * fonts with CFF outlines and vertical metrics. This can substantially
-     * change the size and position of text in fonts such as Source Han Sans.
-     * Horizontal text and TrueType outlines are unaffected.
+     * Use VSFilter-compatible metrics, glyph orientation and substitutions
+     * for @-prefixed fonts with vertical metrics. This can substantially
+     * change the size of CFF fonts such as Source Han Sans. Vertical runs
+     * use OpenType shaping even when simple shaping is requested.
+     * Horizontal text and font selection are unaffected.
      *
      * Disabled by default for compatibility with earlier libass releases.
      * Independent of ASS_FEATURE_INCOMPATIBLE_EXTENSIONS.

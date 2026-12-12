@@ -55,7 +55,7 @@ START(font, ass_font_desc )
     GENERIC(unsigned, bold)
     GENERIC(unsigned, italic)
     GENERIC(int, vertical)  // @font vertical layout
-    GENERIC(int, vertical_metrics)  // GDI metrics requested for vertical CFF fonts
+    GENERIC(int, vertical_metrics)  // GDI-compatible vertical layout requested
 END(ASS_FontDesc)
 
 // describes an outline bitmap

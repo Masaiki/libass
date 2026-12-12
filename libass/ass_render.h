@@ -180,6 +180,12 @@ typedef struct glyph_info {
     struct glyph_info *next;
 } GlyphInfo;
 
+static inline bool ass_glyph_uses_vertical_metrics(const GlyphInfo *info)
+{
+    return (info->flags & DECO_ROTATE) &&
+           info->font->vertical_mode[info->face_index] != VERTICAL_LEGACY;
+}
+
 typedef struct {
     double asc, desc;
 } LineInfo;

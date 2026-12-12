@@ -359,13 +359,13 @@ static int vertical_baseline_offset(FT_Face face, const TT_OS2 *os2)
     return (os2->sTypoAscender + os2->sTypoDescender - face->units_per_EM) / 2;
 }
 
-// Return whether this face also needs the GDI vertical glyph origin.
-static bool set_font_metrics(FT_Face face, bool vertical_metrics)
+static enum ass_vertical_mode set_font_metrics(FT_Face face, bool vertical_metrics)
 {
     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
     TT_Header *head = vertical_metrics && FT_HAS_VERTICAL(face) ?
                       FT_Get_Sfnt_Table(face, ft_sfnt_head) : NULL;
-    if (head && os2 && ass_face_is_postscript(face)) {
+    bool postscript = head && os2 && ass_face_is_postscript(face);
+    if (postscript) {
         // GDI sizes vertical CFF fonts by the width of the head bounding box (#619).
         int offset = vertical_baseline_offset(face, os2);
         int asc = head->xMax + offset;
@@ -375,7 +375,7 @@ static bool set_font_metrics(FT_Face face, bool vertical_metrics)
             face->ascender  = asc;
             face->descender = desc;
             face->height    = height;
-            return true;
+            return VERTICAL_CFF;
         }
     }
 
@@ -409,6 +409,47 @@ static bool set_font_metrics(FT_Face face, bool vertical_metrics)
             face->height = face->ascender - face->descender;
         }
     }
+    return head && os2 && !postscript ? VERTICAL_TRUETYPE : VERTICAL_LEGACY;
+}
+
+// GDI rotates all glyphs of a vertical CFF font. For TrueType it uses
+// fullwidth ranges and the font's double-byte code page.
+bool ass_font_rotate_glyph(ASS_Font *font, int face_index, uint32_t symbol)
+{
+    switch (font->vertical_mode[face_index]) {
+    case VERTICAL_LEGACY:
+        return symbol >= VERTICAL_LOWER_BOUND;
+    case VERTICAL_CFF:
+        return true;
+    case VERTICAL_TRUETYPE:
+        break;
+    }
+
+    if (symbol < 0x80 || (symbol >= 0xff61 && symbol <= 0xff9f))
+        return false;
+    if ((symbol >= 0x1100 && symbol <= 0x11ff) ||
+        (symbol >= 0x2000 && symbol <= 0x206f) ||
+        (symbol >= 0x2100 && symbol <= 0x214f) ||
+        (symbol >= 0x2460 && symbol <= 0x24ff) ||
+        (symbol >= 0x25a0 && symbol <= 0x27ff) ||
+        (symbol >= 0x3001 && symbol <= 0x319f) ||
+        (symbol >= 0x31f0 && symbol <= 0xa4cf) ||
+        (symbol >= 0xac00 && symbol <= 0xd7a3) ||
+        (symbol >= 0xe000 && symbol <= 0xfaff) ||
+        (symbol >= 0xfe30 && symbol <= 0xfe4f) ||
+        (symbol >= 0xff01 && symbol <= 0xff60) ||
+        (symbol >= 0xffe0 && symbol <= 0xffee) ||
+        (symbol >= 0x20000 && symbol <= 0x3ffff))
+        return true;
+
+    TT_OS2 *os2 = FT_Get_Sfnt_Table(font->faces[face_index], FT_SFNT_OS2);
+    // Chinese fonts can also rotate double-byte symbols outside these
+    // ranges, e.g. Greek letters that stay sideways in MS UI Gothic.
+    uint32_t cp = os2 && os2->version >= 1 ? os2->ulCodePageRange1 : 0;
+    if (cp & (1 << 18))
+        return convert_unicode_to_mb(FT_ENCODING_MS_GB2312, symbol) > 0xff;
+    if (cp & (1 << 20))
+        return convert_unicode_to_mb(FT_ENCODING_MS_BIG5, symbol) > 0xff;
     return false;
 }
 
@@ -558,7 +599,7 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         return -1;
 
     ass_charmap_magic(font->library, face);
-    font->use_vertical_metrics[font->n_faces] =
+    font->vertical_mode[font->n_faces] =
         set_font_metrics(face, font->desc.vertical_metrics);
 
     font->faces[font->n_faces] = face;
@@ -909,14 +950,20 @@ bool ass_get_glyph_outline(ASS_Outline *outline, int32_t *advance,
     if (flags & DECO_ROTATE) {
         TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
         int64_t dv, desc;
-        if (os2 && font->use_vertical_metrics[face_index]) {
+        if (os2 && font->vertical_mode[face_index] == VERTICAL_CFF) {
             // The origin is independent of the glyph's vertical advance.
             int offset = vertical_baseline_offset(face, os2);
             dv = ((int64_t) os2->sTypoAscender * y_scale + 0x8000) >> 16;
             desc = ((int64_t) offset * y_scale + 0x8000) >> 16;
         } else {
             desc = os2 ? ((int64_t) os2->sTypoDescender * y_scale + 0x8000) >> 16 : 0;
-            dv = face->glyph->metrics.vertAdvance + desc;
+            if (font->vertical_mode[face_index] == VERTICAL_TRUETYPE) {
+                // The top side bearing in vmtx is relative to the glyph's
+                // top edge, even when two alternates have equal advances.
+                dv = (int64_t) face->glyph->metrics.horiBearingY +
+                     face->glyph->metrics.vertBearingY;
+            } else
+                dv = face->glyph->metrics.vertAdvance + desc;
         }
         if (llabs(desc) > 2 * OUTLINE_MAX || llabs(dv) > 2 * OUTLINE_MAX)
             goto fail;

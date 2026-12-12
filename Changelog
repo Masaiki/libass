@@ -1,3 +1,8 @@
+libass (unreleased)
+ * Add ASS_FEATURE_VERTICAL_METRICS for VSFilter-compatible vertical (@)
+   font sizing, glyph orientation and punctuation placement. Disabled by
+   default to preserve prior rendering.
+
 libass (0.17.5)
  * Fix limited OOB read and write in wrap_lines_measure (GHSA-pjjp-65r7-ppgm; CVE-2026-61627)
  * Fix OOB bit clears for negative Matroska ReadOrder fields (GHSA-5gf7-wjfm-vmvm; CVE-2026-61626)

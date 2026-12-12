@@ -156,7 +156,6 @@ static bool init_features(ASS_Shaper *shaper)
         return false;
 
     shaper->n_features = NUM_FEATURES;
-    shaper->features[VERT].tag = HB_TAG('v', 'e', 'r', 't');
     shaper->features[VERT].end = UINT_MAX;
     shaper->features[VKNA].tag = HB_TAG('v', 'k', 'n', 'a');
     shaper->features[VKNA].end = UINT_MAX;
@@ -175,11 +174,12 @@ static bool init_features(ASS_Shaper *shaper)
  */
 static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
 {
-    // enable vertical substitutions for @font runs
-    if (info->font->desc.vertical)
-        shaper->features[VERT].value = shaper->features[VKNA].value = 1;
-    else
-        shaper->features[VERT].value = shaper->features[VKNA].value = 0;
+    enum ass_vertical_mode mode = info->font->vertical_mode[info->face_index];
+    shaper->features[VERT].tag = mode == VERTICAL_CFF ?
+        HB_TAG('v', 'r', 't', '2') : HB_TAG('v', 'e', 'r', 't');
+    shaper->features[VERT].value = mode == VERTICAL_LEGACY ?
+        info->font->desc.vertical : !!(info->flags & DECO_ROTATE);
+    shaper->features[VKNA].value = mode == VERTICAL_LEGACY && info->font->desc.vertical;
 
     // disable ligatures if horizontal spacing is non-standard
     if (info->hspacing)
@@ -215,11 +215,11 @@ static FT_Glyph_Metrics *
 get_cached_metrics(struct ass_shaper_metrics_data *metrics,
                    hb_codepoint_t unicode, hb_codepoint_t glyph)
 {
-    bool rotate = false;
-    // if @font rendering is enabled and the glyph should be rotated,
-    // make cached_h_advance pick up the right advance later
-    if (metrics->hash_key.font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND)
-        rotate = true;
+    // Legacy layout primes the cache with the nominal glyph's orientation.
+    // In GDI layout the shaping run selects the advance after substitution.
+    ASS_Font *font = metrics->hash_key.font;
+    bool rotate = font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND &&
+                  font->vertical_mode[metrics->hash_key.face_index] == VERTICAL_LEGACY;
 
     GlyphMetricsHashKey key = {
         .font = metrics->hash_key.font,
@@ -268,7 +268,7 @@ size_t ass_glyph_metrics_construct(void *key, void *value, void *priv)
 
     memcpy(v, &face->glyph->metrics, sizeof(FT_Glyph_Metrics));
 
-    if (k->font->use_vertical_metrics[k->face_index])
+    if (k->font->vertical_mode[k->face_index] != VERTICAL_LEGACY)
         v->vertAdvance = d16_to_d6(face->glyph->linearVertAdvance);
     else if (priv)  // rotate
         v->horiAdvance = v->vertAdvance;
@@ -358,7 +358,7 @@ cached_v_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
     if (!metrics)
         return 0;
 
-    return metrics->vertAdvance;
+    return metrics_priv->use_vertical_advance ? -metrics->vertAdvance : metrics->vertAdvance;
 }
 
 static hb_bool_t
@@ -373,6 +373,11 @@ cached_v_origin(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                 hb_position_t *x, hb_position_t *y, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
+    if (metrics_priv->use_vertical_advance) {
+        // ass_get_glyph_outline applies the vertical origin during rotation.
+        *x = *y = 0;
+        return true;
+    }
     FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
     if (!metrics)
         return false;
@@ -492,8 +497,7 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
     metrics->hash_key = key;
     // Vertical substitutions can bypass the nominal glyph's cached advance.
     // Rotation is constant within a shape run, including substituted glyphs.
-    metrics->use_vertical_advance = font->use_vertical_metrics[info->face_index] &&
-                                    (info->flags & DECO_ROTATE);
+    metrics->use_vertical_advance = ass_glyph_uses_vertical_metrics(info);
 
     hb_font_set_funcs(hb_font, shaper->font_funcs, metrics, free);
 
@@ -626,6 +630,7 @@ shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
     int num_glyphs = hb_buffer_get_length(buf);
     hb_glyph_info_t *glyph_info = hb_buffer_get_glyph_infos(buf, NULL);
     hb_glyph_position_t *pos    = hb_buffer_get_glyph_positions(buf, NULL);
+    bool vertical = hb_buffer_get_direction(buf) == HB_DIRECTION_TTB;
 
     for (j = 0; j < num_glyphs; j++) {
         unsigned idx = glyph_info[j].cluster + offset;
@@ -648,10 +653,19 @@ shape_harfbuzz_process_run(GlyphInfo *glyphs, hb_buffer_t *buf, int offset)
         // set position and advance
         info->skip = false;
         info->glyph_index = glyph_info[j].codepoint;
-        info->offset.x    = ass_lrint(pos[j].x_offset * info->scale_x);
-        info->offset.y    = ass_lrint(-pos[j].y_offset * info->scale_y);
-        info->advance.x   = ass_lrint(pos[j].x_advance * info->scale_x);
-        info->advance.y   = ass_lrint(-pos[j].y_advance * info->scale_y);
+        // Keep ASS positioning and line layout in their original coordinate
+        // system. The glyph outline undergoes the same quarter turn.
+        if (vertical) {
+            info->offset.x  = ass_lrint(-info->scale_x * pos[j].y_offset);
+            info->offset.y  = ass_lrint(-info->scale_y * pos[j].x_offset);
+            info->advance.x = ass_lrint(-info->scale_x * pos[j].y_advance);
+            info->advance.y = ass_lrint(-info->scale_y * pos[j].x_advance);
+        } else {
+            info->offset.x  = ass_lrint(pos[j].x_offset * info->scale_x);
+            info->offset.y  = ass_lrint(-pos[j].y_offset * info->scale_y);
+            info->advance.x = ass_lrint(pos[j].x_advance * info->scale_x);
+            info->advance.y = ass_lrint(-pos[j].y_advance * info->scale_y);
+        }
 
         // accumulate advance in the root glyph
         root->cluster_advance.x += info->advance.x;
@@ -670,15 +684,14 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
     hb_buffer_t *buf = shaper->buf;
     hb_segment_properties_t props = HB_SEGMENT_PROPERTIES_DEFAULT;
 
-    // Initialize: skip all glyphs, this is undone later as needed
-    for (i = 0; i < len; i++)
-        glyphs[i].skip = true;
-
     for (i = 0; i < len; i++) {
         if (glyphs[i].drawing_text.str) {
             glyphs[i].skip = false;
             continue;
         }
+        if (shaper->shaping_level == ASS_SHAPING_SIMPLE &&
+            !ass_glyph_uses_vertical_metrics(&glyphs[i]))
+            continue;
 
         int offset = i;
         hb_font_t *font = get_hb_font(shaper, glyphs + offset);
@@ -691,6 +704,10 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         while (i < (len - 1) && run_id == glyphs[i + 1].shape_run_id &&
                 level == shaper->emblevels[i + 1])
             i++;
+
+        // Only clusters that HarfBuzz outputs will be made visible again.
+        for (int j = offset; j <= i; j++)
+            glyphs[j].skip = true;
 
         hb_buffer_pre_allocate(buf, i - offset + 1);
 
@@ -714,11 +731,17 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
 
         props.direction = FRIBIDI_LEVEL_IS_RTL(level) ?
             HB_DIRECTION_RTL : HB_DIRECTION_LTR;
-        props.script = glyphs[offset].script;
+        // TTB lets HarfBuzz find vert even for punctuation-only runs when
+        // the font exposes it under a different script (e.g. hani, #701).
+        GlyphInfo *first = glyphs + offset;
+        if ((first->flags & DECO_ROTATE) &&
+            first->font->vertical_mode[first->face_index] == VERTICAL_TRUETYPE)
+            props.direction = HB_DIRECTION_TTB;
+        props.script = first->script;
         props.language  = hb_shaper_get_run_language(shaper, props.script);
         hb_buffer_set_segment_properties(buf, &props);
 
-        set_run_features(shaper, glyphs + offset);
+        set_run_features(shaper, first);
         hb_shape(font, buf, shaper->features, shaper->n_features);
 
         shape_harfbuzz_process_run(glyphs, buf,
@@ -875,9 +898,15 @@ void ass_shaper_find_runs(ASS_Shaper *shaper, ASS_Renderer *render_priv,
             // get font face and glyph index
             ass_font_get_index(render_priv->fontselect, info->font,
                     info->symbol, &info->face_index, &info->glyph_index);
+            if (info->font->desc.vertical_metrics &&
+                ass_font_rotate_glyph(info->font, info->face_index, info->symbol))
+                info->flags |= DECO_ROTATE;
         }
         if (i > 0) {
             GlyphInfo *last = glyphs + i - 1;
+            // Keep variation selectors and joiners in their base glyph's run.
+            if (info->skip && info->font == last->font && info->font->desc.vertical_metrics)
+                info->flags |= last->flags & DECO_ROTATE;
             if ((last->font != info->font ||
                     (!info->skip &&
                         last->face_index != info->face_index) ||
@@ -957,12 +986,16 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     FriBidiParType dir, *pdir;
     GlyphInfo *glyphs = text_info->glyphs;
     shaper->event_text = text_info->event_text;
+    bool use_harfbuzz = shaper->shaping_level != ASS_SHAPING_SIMPLE;
 
     if (!check_codepoint_allocations(shaper, text_info->length))
         return false;
 
-    for (i = 0; i < text_info->length; i++)
+    for (i = 0; i < text_info->length; i++) {
         shaper->event_text[i] = glyphs[i].symbol;
+        if (!use_harfbuzz && ass_glyph_uses_vertical_metrics(&glyphs[i]))
+            use_harfbuzz = true;
+    }
 
     fribidi_get_bidi_types(shaper->event_text,
             text_info->length, shaper->ctypes);
@@ -1011,14 +1044,11 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
         }
     }
 
-    switch (shaper->shaping_level) {
-    case ASS_SHAPING_SIMPLE:
+    // Even with simple shaping, opt-in vertical runs require OpenType
+    // substitutions. Keep FriBidi's results for all other runs.
+    if (shaper->shaping_level == ASS_SHAPING_SIMPLE)
         shape_fribidi(shaper, glyphs, text_info->length);
-        return true;
-    case ASS_SHAPING_COMPLEX:
-    default:
-        return shape_harfbuzz(shaper, glyphs, text_info->length);
-    }
+    return !use_harfbuzz || shape_harfbuzz(shaper, glyphs, text_info->length);
 }
 
 /**
